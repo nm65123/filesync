@@ -10,6 +10,38 @@ use sqlx::postgres::PgPoolOptions;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+/// `ADD COLUMN IF NOT EXISTS`, `CREATE SEQUENCE IF NOT EXISTS` si `CREATE INDEX IF NOT EXISTS`
+/// au aparut in PostgreSQL 9.5/9.6; pe baze mai vechi le rescriem ca blocuri DO care verifica
+/// intai (merg pe orice versiune).
+fn portable(sql: &str) -> String {
+    let words: Vec<&str> = sql.split_whitespace().collect();
+    // ALTER TABLE t ADD COLUMN IF NOT EXISTS c tip...
+    if words.len() > 8 && words[..3] == ["ALTER", "TABLE", words[2]] && words[3..8] == ["ADD", "COLUMN", "IF", "NOT", "EXISTS"] {
+        let (table, column) = (words[2], words[8]);
+        let rest = words[9..].join(" ");
+        return format!(
+            "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = '{table}' AND column_name = '{column}') \
+             THEN ALTER TABLE {table} ADD COLUMN {column} {rest}; END IF; END $$"
+        );
+    }
+    // CREATE SEQUENCE IF NOT EXISTS s
+    if words.len() == 6 && words[..5] == ["CREATE", "SEQUENCE", "IF", "NOT", "EXISTS"] {
+        let name = words[5];
+        return format!(
+            "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_class WHERE relname = '{name}') THEN CREATE SEQUENCE {name}; END IF; END $$"
+        );
+    }
+    // CREATE INDEX IF NOT EXISTS i ON ...
+    if words.len() > 6 && words[..5] == ["CREATE", "INDEX", "IF", "NOT", "EXISTS"] {
+        let name = words[5];
+        let rest = words[6..].join(" ");
+        return format!(
+            "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_class WHERE relname = '{name}') THEN CREATE INDEX {name} {rest}; END IF; END $$"
+        );
+    }
+    sql.to_string()
+}
+
 const SCHEMA: [&str; 16] = [
     "CREATE TABLE IF NOT EXISTS users (
         id       SERIAL PRIMARY KEY,
@@ -83,7 +115,8 @@ async fn start() -> Result<(), Box<dyn std::error::Error>> {
     let url = std::env::var("DATABASE_URL").map_err(|_| "lipseste variabila DATABASE_URL")?;
     let pool = PgPoolOptions::new().max_connections(5).connect(&url).await?;
     for sql in SCHEMA {
-        sqlx::query(sql).execute(&pool).await?;
+        // Textul este al nostru (SCHEMA), doar rescris; nu vine de la utilizator.
+        sqlx::query(sqlx::AssertSqlSafe(portable(sql))).execute(&pool).await?;
     }
     if admin::run(&pool, &data, &args).await? {
         return Ok(());

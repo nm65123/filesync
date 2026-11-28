@@ -62,7 +62,8 @@ pub async fn run(pool: &PgPool, data: &Path, args: &[String]) -> Res<bool> {
             }
             let hash = read_password(name)?;
             let done = sqlx::query(
-                "INSERT INTO users (name, password) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING",
+                // (fara ON CONFLICT, ca sa mearga si pe PostgreSQL mai vechi de 9.5)
+                "INSERT INTO users (name, password) SELECT $1, $2 WHERE NOT EXISTS (SELECT 1 FROM users WHERE name = $1)",
             )
             .bind(name)
             .bind(&hash)

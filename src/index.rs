@@ -37,13 +37,51 @@ struct OnDisk {
     mtime: i64,
 }
 
-const UPSERT: &str = "
-    INSERT INTO files (owner, path, is_dir, size, hash, modified, seq)
-    VALUES ($1, $2, $3, $4, $5, to_timestamp($6), nextval('files_seq'))
-    ON CONFLICT (owner, path) DO UPDATE
-    SET is_dir = $3, size = $4, hash = $5, modified = to_timestamp($6),
-        version = files.version + 1, seq = nextval('files_seq'), deleted = false
-    RETURNING version";
+/// Scrie sau innoieste un rand din index si intoarce versiunea noua. In doi pasi (UPDATE,
+/// apoi INSERT daca nu era nimic), nu cu ON CONFLICT, ca sa mearga si pe PostgreSQL < 9.5;
+/// este sigur fiindca scrierile unui utilizator se fac sub blocarea din `lock`.
+async fn upsert(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    owner: i32,
+    path: &str,
+    is_dir: bool,
+    size: i64,
+    hash: &str,
+    mtime: i64,
+) -> Res<i64> {
+    let updated = sqlx::query_as::<_, (i64,)>(
+        "UPDATE files
+         SET is_dir = $3, size = $4, hash = $5, modified = to_timestamp($6),
+             version = version + 1, seq = nextval('files_seq'), deleted = false
+         WHERE owner = $1 AND path = $2
+         RETURNING version",
+    )
+    .bind(owner)
+    .bind(path)
+    .bind(is_dir)
+    .bind(size)
+    .bind(hash)
+    .bind(mtime as f64)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some((version,)) = updated {
+        return Ok(version);
+    }
+    let (version,) = sqlx::query_as::<_, (i64,)>(
+        "INSERT INTO files (owner, path, is_dir, size, hash, modified, seq)
+         VALUES ($1, $2, $3, $4, $5, to_timestamp($6), nextval('files_seq'))
+         RETURNING version",
+    )
+    .bind(owner)
+    .bind(path)
+    .bind(is_dir)
+    .bind(size)
+    .bind(hash)
+    .bind(mtime as f64)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(version)
+}
 
 /// Directoarele parinte ale unei cai: "a/b/c.txt" -> ["a", "a/b"].
 fn parents(path: &str) -> Vec<&str> {
@@ -143,16 +181,7 @@ pub async fn record_file(
     for dir in parents(path) {
         ensure_dir(tx, owner, dir).await?;
     }
-    let (version,) = sqlx::query_as::<_, (i64,)>(UPSERT)
-        .bind(owner)
-        .bind(path)
-        .bind(false)
-        .bind(size)
-        .bind(hash)
-        .bind(mtime as f64)
-        .fetch_one(&mut **tx)
-        .await?;
-    Ok(version)
+    upsert(tx, owner, path, false, size, hash, mtime).await
 }
 
 /// Scrierile in index ale unui utilizator se fac pe rand, ca ordinea `seq` sa fie
@@ -166,18 +195,28 @@ async fn lock(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, owner: i32) -> Res
 }
 
 async fn ensure_dir(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, owner: i32, path: &str) -> Res<()> {
-    sqlx::query(
-        "INSERT INTO files (owner, path, is_dir, size, hash, seq)
-         VALUES ($1, $2, true, 0, '', nextval('files_seq'))
-         ON CONFLICT (owner, path) DO UPDATE
+    // Randul exista si este un director viu: nimic de facut. Altfel il innoim sau il cream.
+    let updated = sqlx::query(
+        "UPDATE files
          SET is_dir = true, size = 0, hash = '', deleted = false,
-             version = files.version + 1, seq = nextval('files_seq')
-         WHERE files.deleted OR NOT files.is_dir",
+             version = version + 1, seq = nextval('files_seq')
+         WHERE owner = $1 AND path = $2 AND (deleted OR NOT is_dir)",
     )
     .bind(owner)
     .bind(path)
     .execute(&mut **tx)
     .await?;
+    if updated.rows_affected() == 0 {
+        sqlx::query(
+            "INSERT INTO files (owner, path, is_dir, size, hash, seq)
+             SELECT $1, $2, true, 0, '', nextval('files_seq')
+             WHERE NOT EXISTS (SELECT 1 FROM files WHERE owner = $1 AND path = $2)",
+        )
+        .bind(owner)
+        .bind(path)
+        .execute(&mut **tx)
+        .await?;
+    }
     Ok(())
 }
 
@@ -258,15 +297,7 @@ pub async fn sync(pool: &PgPool, root: &Path, owner: i32, rel: &str) -> Res<Stat
                 ensure_dir(&mut tx, owner, dir).await?;
             }
         }
-        sqlx::query(UPSERT)
-            .bind(owner)
-            .bind(path)
-            .bind(on_disk.dir)
-            .bind(on_disk.size)
-            .bind(hash)
-            .bind(on_disk.mtime as f64)
-            .execute(&mut *tx)
-            .await?;
+        upsert(&mut tx, owner, path, on_disk.dir, on_disk.size, hash, on_disk.mtime).await?;
     }
     if !gone.is_empty() {
         sqlx::query(
@@ -288,17 +319,30 @@ pub async fn sync(pool: &PgPool, root: &Path, owner: i32, rel: &str) -> Res<Stat
 pub async fn carry(pool: &PgPool, owner: i32, src: &str, dst: &str) -> Res<()> {
     let mut tx = pool.begin().await?;
     lock(&mut tx, owner).await?;
+    // Intai randurile de la destinatie care exista deja, apoi cele noi (fara ON CONFLICT).
+    sqlx::query(
+        "UPDATE files AS d
+         SET is_dir = s.is_dir, size = s.size, hash = s.hash, modified = s.modified,
+             version = d.version + 1, seq = nextval('files_seq'), deleted = false
+         FROM files AS s
+         WHERE s.owner = $1 AND NOT s.deleted
+           AND (s.path = $2 OR left(s.path, length($2) + 1) = $2 || '/')
+           AND d.owner = $1 AND d.path = $3 || substr(s.path, length($2) + 1)",
+    )
+    .bind(owner)
+    .bind(src)
+    .bind(dst)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "INSERT INTO files (owner, path, is_dir, size, hash, modified, seq)
-         SELECT owner, $3 || substr(path, length($2) + 1), is_dir, size, hash, modified,
+         SELECT s.owner, $3 || substr(s.path, length($2) + 1), s.is_dir, s.size, s.hash, s.modified,
                 nextval('files_seq')
-         FROM files
-         WHERE owner = $1 AND NOT deleted
-           AND (path = $2 OR left(path, length($2) + 1) = $2 || '/')
-         ON CONFLICT (owner, path) DO UPDATE
-         SET is_dir = EXCLUDED.is_dir, size = EXCLUDED.size, hash = EXCLUDED.hash,
-             modified = EXCLUDED.modified, version = files.version + 1,
-             seq = EXCLUDED.seq, deleted = false",
+         FROM files AS s
+         WHERE s.owner = $1 AND NOT s.deleted
+           AND (s.path = $2 OR left(s.path, length($2) + 1) = $2 || '/')
+           AND NOT EXISTS (SELECT 1 FROM files AS d
+                           WHERE d.owner = $1 AND d.path = $3 || substr(s.path, length($2) + 1))",
     )
     .bind(owner)
     .bind(src)

@@ -436,6 +436,24 @@ the token from a file instead of asking.
 To replace a token later, run `setup` again with the same directory; the
 sync state is kept.
 
+**Several directories, one account.** `--remote NAME` binds the profile to
+one directory of the account instead of the whole account: the profile
+sees, uploads to and deletes from `NAME/` only, and the directory is created
+on the server if needed. With different profiles, one account can hold
+several unrelated directories of one computer:
+
+```powershell
+.\filesync-client.exe setup --profile invoices --url https://files.example.com:8443 `
+    --user alice --dir D:\Invoices --remote invoices
+.\filesync-client.exe setup --profile contracts --url https://files.example.com:8443 `
+    --user alice --dir E:\Contracts --remote contracts
+.\filesync-client.exe autostart on --profile invoices
+.\filesync-client.exe autostart on --profile contracts
+```
+
+The same option works for `mount` and `cloud` profiles (`setup` without
+`--dir`). `status` shows the server directory of a profile.
+
 ### 4.4 Run
 
 ```sh

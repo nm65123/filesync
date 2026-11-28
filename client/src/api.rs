@@ -48,6 +48,9 @@ pub struct Api {
     agent: ureq::Agent,
     base: String,
     auth: String,
+    /// Directorul de pe server sub care lucreaza acest profil ("" = tot contul; altfel
+    /// "nume/"). Toate caile sunt relative la el; ce este in afara lui nu se vede.
+    prefix: String,
 }
 
 /// Citeste si calculeaza hash-ul a ceea ce trece prin el.
@@ -83,7 +86,11 @@ fn network(e: ureq::Error) -> Fail {
 }
 
 impl Api {
-    pub fn new(url: &str, user: &str, token: &str, ca_cert: Option<&Path>) -> Result<Api, String> {
+    pub fn new(url: &str, user: &str, token: &str, ca_cert: Option<&Path>, remote: Option<&str>) -> Result<Api, String> {
+        let remote = remote.unwrap_or("").trim_matches('/');
+        if remote.split('/').any(|p| p == "." || p == "..") || remote.contains('\\') {
+            return Err(format!("director de pe server invalid: {remote}"));
+        }
         let mut tls = ureq::tls::TlsConfig::builder();
         if let Some(path) = ca_cert {
             let pem = std::fs::read(path)
@@ -104,7 +111,26 @@ impl Api {
             agent,
             base: url.trim_end_matches('/').to_string(),
             auth: format!("Basic {credentials}"),
+            prefix: if remote.is_empty() { String::new() } else { format!("{remote}/") },
         })
+    }
+
+    /// Directorul de pe server al profilului (fara "/" la sfarsit), daca este unul.
+    pub fn remote(&self) -> Option<&str> {
+        self.prefix.strip_suffix('/')
+    }
+
+    /// Calea de pe server a unei cai a profilului.
+    fn full(&self, path: &str) -> String {
+        format!("{}{path}", self.prefix)
+    }
+
+    /// Se asigura ca directorul profilului exista pe server.
+    pub fn ensure_remote(&self) -> Result<(), Fail> {
+        match self.remote() {
+            Some(dir) => self.mkdir_full(dir),
+            None => Ok(()),
+        }
     }
 
     /// Mesajul de eroare al serverului, pentru raspunsurile care nu sunt 2xx.
@@ -142,7 +168,18 @@ impl Api {
             let reply: ChangesReply =
                 serde_json::from_str(&text).map_err(|e| Fail::Network(format!("raspuns invalid: {e}")))?;
             cursor = reply.cursor;
-            all.extend(reply.entries);
+            // Doar ce este sub directorul profilului, cu calea relativa la el.
+            all.extend(reply.entries.into_iter().filter_map(|mut entry| {
+                if self.prefix.is_empty() {
+                    return Some(entry);
+                }
+                let rest = entry.path.strip_prefix(&self.prefix)?;
+                if rest.is_empty() {
+                    return None;
+                }
+                entry.path = rest.to_string();
+                Some(entry)
+            }));
             if !reply.more {
                 return Ok((all, cursor));
             }
@@ -151,7 +188,7 @@ impl Api {
 
     /// Descarca un fisier in `dest`. Intoarce hash-ul continutului primit.
     pub fn download(&self, path: &str, dest: &Path) -> Result<String, Fail> {
-        let url = format!("{}/files/{}", self.base, encode(path));
+        let url = format!("{}/files/{}", self.base, encode(&self.full(path)));
         let mut response = self
             .agent
             .get(&url)
@@ -178,7 +215,7 @@ impl Api {
         mtime: i64,
         if_version: i64,
     ) -> Result<(i64, String), Fail> {
-        let url = format!("{}/files/{}", self.base, encode(path));
+        let url = format!("{}/files/{}", self.base, encode(&self.full(path)));
         let file = std::fs::File::open(source).map_err(|e| Fail::Network(e.to_string()))?;
         // Citim exact `size` octeti, cat am anuntat, chiar daca fisierul creste intre timp.
         let mut reader = Hashing { inner: file.take(size), hasher: blake3::Hasher::new() };
@@ -206,7 +243,7 @@ impl Api {
     /// Sterge de pe server. Un director este sters doar daca este gol.
     /// Daca nu mai exista, este tot succes.
     pub fn delete(&self, path: &str, if_version: Option<i64>) -> Result<(), Fail> {
-        let url = format!("{}/files/{}", self.base, encode(path));
+        let url = format!("{}/files/{}", self.base, encode(&self.full(path)));
         let mut request = self
             .agent
             .delete(&url)
@@ -225,7 +262,7 @@ impl Api {
     /// Muta sau redenumeste pe server (un fisier existent la destinatie este inlocuit).
     pub fn rename(&self, from: &str, to: &str) -> Result<(), Fail> {
         let url = format!("{}/api/move", self.base);
-        let body = serde_json::json!({ "from": from, "to": to }).to_string();
+        let body = serde_json::json!({ "from": self.full(from), "to": self.full(to) }).to_string();
         let response = self
             .agent
             .post(&url)
@@ -240,6 +277,10 @@ impl Api {
     }
 
     pub fn mkdir(&self, path: &str) -> Result<(), Fail> {
+        self.mkdir_full(&self.full(path))
+    }
+
+    fn mkdir_full(&self, path: &str) -> Result<(), Fail> {
         let url = format!("{}/api/dirs/{}", self.base, encode(path));
         let response = self
             .agent

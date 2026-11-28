@@ -33,8 +33,9 @@ fn out(line: &str) {
 }
 
 const HELP: &str = "\
-filesync-client setup --url URL --user NUME --dir DIRECTOR [--ca-cert FISIER] [--token-file FISIER]
-                                 leaga un director local de un cont de pe server
+filesync-client setup --url URL --user NUME --dir DIRECTOR [--remote DIRECTOR] [--ca-cert FISIER] [--token-file FISIER]
+                                 leaga un director local de un cont de pe server; cu --remote,
+                                 doar de un director al contului (mai multe profiluri, un cont)
 filesync-client once             o sincronizare, apoi se opreste
 filesync-client run [--interval SECUNDE]
                                  sincronizeaza continuu (implicit la 10 secunde)
@@ -70,6 +71,9 @@ struct Config {
     #[serde(default)]
     dir: Option<PathBuf>,
     ca_cert: Option<PathBuf>,
+    /// Directorul de pe server al profilului; None = tot contul.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote: Option<String>,
     /// (Windows) directorul cu fisiere virtuale, tinut minte de la prima rulare a lui `cloud`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cloud_dir: Option<PathBuf>,
@@ -349,7 +353,7 @@ fn load(home: &Path) -> Res<(Config, api::Api)> {
     let bytes = std::fs::read(&path)
         .map_err(|_| format!("nu exista configuratie ({}). Ruleaza intai `filesync-client setup`.", path.display()))?;
     let config: Config = serde_json::from_slice(&bytes).map_err(|e| format!("configuratie stricata: {e}"))?;
-    let api = api::Api::new(&config.url, &config.user, &config.token, config.ca_cert.as_deref())?;
+    let api = api::Api::new(&config.url, &config.user, &config.token, config.ca_cert.as_deref(), config.remote.as_deref())?;
     Ok((config, api))
 }
 
@@ -385,8 +389,10 @@ fn setup(home: &Path, args: &[String]) -> Res<()> {
         }
         None => None,
     };
-    let api = api::Api::new(&url, &user, &token, ca_cert.as_deref())?;
+    let remote = option(args, "--remote").map(|r| r.trim_matches('/').to_string()).filter(|r| !r.is_empty());
+    let api = api::Api::new(&url, &user, &token, ca_cert.as_deref(), remote.as_deref())?;
     api.changes(i64::MAX).map_err(|e| format!("nu ma pot conecta la server: {e}"))?;
+    api.ensure_remote().map_err(|e| format!("nu pot crea directorul de pe server: {e}"))?;
 
     let dir = match dir {
         Some(dir) => {
@@ -401,6 +407,7 @@ fn setup(home: &Path, args: &[String]) -> Res<()> {
         token,
         dir,
         ca_cert,
+        remote,
         cloud_dir: None,
         cloud_cache_size: None,
         cloud_free_after_days: None,
@@ -582,6 +589,9 @@ fn start() -> Res<()> {
             let state = state::State::load(&home.join("state.json"))?;
             println!("server:     {}", config.url);
             println!("utilizator: {}", config.user);
+            if let Some(remote) = &config.remote {
+                println!("pe server:  {remote}/ (doar acest director al contului)");
+            }
             match &config.dir {
                 Some(dir) => println!("director:   {}", dir.display()),
                 None => println!("director:   (niciunul; profil pentru disc virtual)"),

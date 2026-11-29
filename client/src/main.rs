@@ -390,6 +390,23 @@ fn setup(home: &Path, args: &[String]) -> Res<()> {
         None => None,
     };
     let remote = option(args, "--remote").map(|r| r.trim_matches('/').to_string()).filter(|r| !r.is_empty());
+    // Starea profilului (ce stie ca e sincronizat) este legata de locul de pe server. Daca
+    // locul se schimba, starea veche ar face clientul sa stearga sau sa amestece fisiere.
+    if let Ok(bytes) = std::fs::read(home.join("config.json")) {
+        let old_remote = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|v| v.get("remote").and_then(|r| r.as_str()).map(str::to_string));
+        let has_state = home.join("state.json").exists() || home.join("cloud.json").exists();
+        if has_state && old_remote != remote {
+            return Err(format!(
+                "profilul are deja fisiere sincronizate cu {} de pe server; nu il pot muta pe {}.\n\
+                 Opreste-l si sterge directorul profilului ({}), apoi ruleaza din nou setup.",
+                old_remote.map(|r| format!("{r}/")).unwrap_or_else(|| "tot contul".into()),
+                remote.as_ref().map(|r| format!("{r}/")).unwrap_or_else(|| "tot contul".into()),
+                home.display()
+            ));
+        }
+    }
     let api = api::Api::new(&url, &user, &token, ca_cert.as_deref(), remote.as_deref())?;
     api.changes(i64::MAX).map_err(|e| format!("nu ma pot conecta la server: {e}"))?;
     api.ensure_remote().map_err(|e| format!("nu pot crea directorul de pe server: {e}"))?;
@@ -469,9 +486,37 @@ fn summary(report: &sync::Report) -> String {
     )
 }
 
+/// Optiunile cunoscute: cele cu valoare si cele fara. O optiune necunoscuta (sau scrisa
+/// gresit) opreste programul, in loc sa fie ignorata in tacere.
+const VALUE_OPTIONS: &[&str] = &[
+    "--profile", "--log", "--url", "--user", "--dir", "--remote", "--ca-cert", "--token-file",
+    "--interval", "--cache-size", "--free-after",
+];
+const FLAG_OPTIONS: &[&str] = &["--allow-mass-delete", "--unregister"];
+
+fn check_options(args: &[String]) -> Res<()> {
+    let mut i = 1;
+    while i < args.len() {
+        let arg = &args[i];
+        if VALUE_OPTIONS.contains(&arg.as_str()) {
+            if args.get(i + 1).is_none_or(|v| v.starts_with("--")) {
+                return Err(format!("{arg} are nevoie de o valoare"));
+            }
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--") && !FLAG_OPTIONS.contains(&arg.as_str()) {
+            return Err(format!("optiune necunoscuta: {arg}\n\n{HELP}"));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 fn start() -> Res<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = args.first().map(String::as_str).unwrap_or("help");
+    check_options(&args)?;
     let profile = option(&args, "--profile").unwrap_or_else(|| "default".into());
     if profile.is_empty() || !profile.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return Err("numele profilului poate contine doar litere, cifre, - si _".into());

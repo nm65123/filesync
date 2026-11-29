@@ -14,9 +14,14 @@ pub struct Local {
 }
 
 /// Fisiere temporare si de sistem care nu se sincronizeaza.
+/// Directorul (in radacina sincronizata) in care ajung fisierele sterse local din cauza unei
+/// stergeri venite de pe server, in loc sa fie sterse definitiv. Nu se sincronizeaza.
+pub const TRASH: &str = ".filesync-sterse";
+
 pub fn ignored(name: &str) -> bool {
     let lower = name.to_lowercase();
-    name.starts_with(TEMP_PREFIX)
+    name == TRASH
+        || name.starts_with(TEMP_PREFIX)
         || name.starts_with("~$")
         || name.starts_with("._")
         || name.starts_with(".~lock.")

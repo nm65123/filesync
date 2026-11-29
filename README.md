@@ -522,10 +522,18 @@ Anywhere, `--log FILE` writes the messages to a file, with date and time
   kept as `name (conflict 2026-11-16 computer).ext` and uploaded too.
 - Deletions travel in both directions. A file changed on one side wins over
   its deletion on the other.
-- If more than 50 entries and more than half of everything would be deleted
-  from the server in one go, the client stops and asks you to confirm with
-  `--allow-mass-delete`. If the local directory is missing (a disk that is
-  not mounted), it does nothing.
+- A file deleted on the server is never deleted for good on this computer:
+  it is moved to `.filesync-sterse/DATE/` inside the synced directory (never
+  synced; empty it yourself when you are sure).
+- Mass deletions are stopped in both directions: if more than 50 entries and
+  more than half of everything would be deleted from the server, or more
+  than 20 entries and over a quarter of everything would be deleted from this
+  computer because they disappeared from the server, the client does nothing
+  and asks you to confirm with `--allow-mass-delete`. If the local directory
+  is missing (a disk that is not mounted), it does nothing.
+- Unknown or misspelled options are refused. A profile that has already
+  synced cannot be moved to another server directory with `setup`; delete
+  the profile's directory first.
 - Temporary and system files are not synced: `~$*`, `.~lock.*`, `*.tmp`,
   `*.part`, `*.crdownload`, `Thumbs.db`, `desktop.ini`, `.DS_Store`.
 - A file that is still being written is left for the next round.
@@ -657,6 +665,9 @@ How it behaves:
   the change settles (system notifications; a full scan every 5 minutes);
   a new file becomes a placeholder with its content kept locally. Renames
   transfer nothing.
+- If many files disappear from the server at once (more than 20 and over a
+  quarter of what the profile knows), they are not deleted here until the
+  client is started with `--allow-mass-delete`.
 - If a file was changed on both sides, your version is uploaded as
   `name (conflict date computer).ext` and the name keeps the server's
   version.

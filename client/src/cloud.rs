@@ -438,6 +438,23 @@ impl Shared {
         let (mut deleted, mut live): (Vec<Entry>, Vec<Entry>) = entries.into_iter().partition(|e| e.deleted);
         deleted.sort_by(|a, b| b.path.cmp(&a.path));
         live.sort_by(|a, b| a.path.cmp(&b.path));
+        // Protectie: multe stergeri venite deodata de pe server (un director golit sau mutat pe
+        // server) nu golesc acest calculator fara --allow-mass-delete.
+        let known_deleted = {
+            let state = self.state();
+            deleted.iter().filter(|e| state.files.contains_key(&e.path)).count()
+        };
+        let total = self.state().files.len();
+        if known_deleted > 20 && known_deleted * 4 > total && !self.allow_mass_delete {
+            self.later(
+                "*stergeri*",
+                &format!(
+                    "{known_deleted} din {total} fisiere au disparut de pe server; nu le sterg de aici. \
+                     Daca stergerea a fost intentionata, porneste cu --allow-mass-delete"
+                ),
+            );
+            return Ok(0);
+        }
         for entry in deleted {
             self.state().held.remove(&entry.path);
             let known = self.state().files.get(&entry.path).cloned();

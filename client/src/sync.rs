@@ -138,6 +138,24 @@ fn known_dir(version: i64) -> Known {
 }
 
 /// O trecere completa de sincronizare. `log` primeste cate o linie pentru fiecare lucru facut.
+/// Muta un fisier sters de pe server in `.filesync-sterse/AAAA-LL-ZZ/cale`, in aceeasi
+/// radacina (acelasi disc, deci mutarea este instantanee). Intoarce calea relativa a copiei.
+fn to_trash(root: &Path, path: &str, target: &Path) -> std::io::Result<String> {
+    let day = date(now());
+    let mut rel = format!("{}/{day}/{path}", scan::TRASH);
+    let mut n = 2;
+    while scan::local_path(root, &rel).exists() {
+        rel = format!("{}/{day} ({n})/{path}", scan::TRASH);
+        n += 1;
+    }
+    let dest = scan::local_path(root, &rel);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::rename(target, &dest)?;
+    Ok(rel)
+}
+
 pub fn sync_once(
     api: &Api,
     root: &Path,
@@ -277,6 +295,20 @@ pub fn sync_once(
         ));
     }
 
+    // 2b. Aceeasi protectie in sens invers: multe stergeri venite de pe server inseamna de obicei
+    // un director golit sau mutat pe server, nu o dorinta de a goli calculatorul. Partea care are
+    // datele nu este golita de partea goala.
+    let to_delete_local = plan.values().filter(|a| matches!(a, Action::DeleteLocal)).count();
+    if to_delete_local > 20 && to_delete_local * 4 > state.files.len() && !options.allow_mass_delete {
+        return Err(format!(
+            "{to_delete_local} din {} fisiere si directoare au disparut de pe server si ar fi sterse \
+             de pe acest calculator. Nu fac nimic. Daca stergerea de pe server a fost intentionata, \
+             ruleaza din nou cu --allow-mass-delete (fisierele ajung oricum in {}, nu sunt sterse definitiv).",
+            state.files.len(),
+            scan::TRASH
+        ));
+    }
+
     // 3. Executie: intai tot ce creeaza (de sus in jos), apoi stergerile (de jos in sus).
     let run = |path: &str, action: &Action, state: &mut State, report: &mut Report, log: &mut dyn FnMut(String)| {
         match execute(api, root, state, options, &local, path, action, report, log) {
@@ -380,11 +412,14 @@ fn execute(
                     if known.as_ref().is_some_and(|k| k.size != l.size || k.mtime != l.mtime) {
                         return Step::Later("modificat local intre timp".into());
                     }
-                    if let Err(e) = std::fs::remove_file(&target) {
-                        return Step::Failed(format!("nu pot sterge: {e}"));
+                    // Nu se sterge definitiv: fisierul ajunge in cosul din radacina.
+                    match to_trash(root, path, &target) {
+                        Ok(kept) => {
+                            report.deleted_local += 1;
+                            log(format!("sters     {path} (local; pastrat in {kept})"));
+                        }
+                        Err(e) => return Step::Failed(format!("nu pot muta in {}: {e}", scan::TRASH)),
                     }
-                    report.deleted_local += 1;
-                    log(format!("sters     {path} (local)"));
                 }
             }
             state.files.remove(path);

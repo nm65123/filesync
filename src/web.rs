@@ -98,7 +98,7 @@ async fn login(State(app): State<App>, Form(form): Form<LoginForm>) -> Result<Re
     let token = token[..64.min(token.len())].to_string();
     // Sesiunile vechi ale tuturor se curata cu ocazia asta.
     let _ = sqlx::query("DELETE FROM sessions WHERE expires < now()").execute(&app.pool).await;
-    sqlx::query("INSERT INTO sessions (token, user_id, expires) VALUES ($1, $2, now() + make_interval(days => $3))")
+    sqlx::query("INSERT INTO sessions (token, user_id, expires) VALUES ($1, $2, now() + $3 * interval '1 day')")
         .bind(&token)
         .bind(user.id)
         .bind(SESSION_DAYS as i32)
